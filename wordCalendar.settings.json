@@ -1,5 +1,6 @@
 {
-  "maxDots": 6,
-  "wordsPerDot": 250,
-  "colorGradient": "orange"
+  "maxDots": 8,
+  "maxWords": 1000,
+  "colorGradient": "green",
+  "view": "month"
 }
