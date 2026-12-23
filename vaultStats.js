@@ -1,8 +1,11 @@
 // vaultStats.js
 // Displays total page, word, and character counts for the whole vault.
+// Updates itself when notes change.
 //
-// Usage (in a dataviewjs block):
-//   await dv.view("Scripts/vaultStats")
+// Usage (in a js-engine block):
+//   const script = "Scripts/vaultStats.js";
+//   const ctx = await engine.internal.getContextForMarkdownCallingJSFile(context.file?.path ?? "", script);
+//   return (await engine.internal.executeFile(script, { component, container, context: ctx })).result;
 //
 // Performance notes for large vaults:
 //   • Per-file results are cached by (mtime, size) in Scripts/vaultStats.cache.json,
@@ -12,26 +15,46 @@
 //     arrays allocated per file.
 //   • Word rules match wordCalendar.js: frontmatter and fenced code blocks are ignored.
 
-(async () => {
-  const SCRIPT = "vaultStats";
+const SCRIPT = "vaultStats";
 
-  // ── error reporting ──────────────────────────────────────────────────────
+const kit = await engine.importJs("Scripts/lib/blockKit.js");
+const { showError, refreshOnChange } = kit.block({ name: SCRIPT, container, component });
 
-  function showCallout(type, title, message) {
-    const box = dv.container.createDiv({ cls: "callout", attr: { "data-callout": type } });
-    box.createDiv({ cls: "callout-title" })
-      .createDiv({ cls: "callout-title-inner", text: `${SCRIPT}: ${title}` });
-    box.createDiv({ cls: "callout-content" }).createEl("p", { text: message });
+const CACHE_PATH = "Scripts/vaultStats.cache.json";
+
+// ── cache ────────────────────────────────────────────────────────────────
+// path → [mtime, size, words, chars, charsNoSpaces]
+// Read from disk once per block; kept in memory across redraws. Saved after the
+// first draw (if anything changed) and again when the block closes.
+
+let cache = null, dirty = false;
+
+async function loadCache() {
+  // A missing or corrupt cache just means every file is re-read.
+  if (await app.vault.adapter.exists(CACHE_PATH)) {
+    try {
+      const parsed = JSON.parse(await app.vault.adapter.read(CACHE_PATH));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      console.warn(`[${SCRIPT}] ignoring cache with unexpected shape`);
+    } catch (err) {
+      console.warn(`[${SCRIPT}] could not read ${CACHE_PATH}; rebuilding it`, err);
+    }
   }
+  return {};
+}
 
-  function showError(err, context = "something went wrong") {
-    console.error(`[${SCRIPT}] ${context}`, err);
-    showCallout("error", context, `${err?.message ?? err} (details in the developer console)`);
-  }
+async function saveCache() {
+  if (!dirty) return;
+  dirty = false;
+  // Not fatal: the stats are still correct, the next run is just slower.
+  try { await app.vault.adapter.write(CACHE_PATH, JSON.stringify(cache)); }
+  catch (err) { console.warn(`[${SCRIPT}] could not save ${CACHE_PATH}`, err); }
+}
 
+async function draw() {
+  container.empty();
   try {
 
-  const CACHE_PATH = "Scripts/vaultStats.cache.json";
   const BATCH_SIZE = 64;
   const t0 = performance.now();
 
@@ -72,20 +95,7 @@
     return [words, body.length, nonSpace];
   }
 
-  // ── cache ────────────────────────────────────────────────────────────────
-  // path → [mtime, size, words, chars, charsNoSpaces]
-
-  // A missing or corrupt cache just means every file is re-read.
-  let cache = {};
-  if (await app.vault.adapter.exists(CACHE_PATH)) {
-    try {
-      const parsed = JSON.parse(await app.vault.adapter.read(CACHE_PATH));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) cache = parsed;
-      else console.warn(`[${SCRIPT}] ignoring cache with unexpected shape`);
-    } catch (err) {
-      console.warn(`[${SCRIPT}] could not read ${CACHE_PATH}; rebuilding it`, err);
-    }
-  }
+  cache ??= await loadCache();
   const validEntry = (e) => Array.isArray(e) && e.length === 5 && e.every(Number.isFinite);
 
   const files = app.vault.getMarkdownFiles();
@@ -112,12 +122,8 @@
   if (unreadable.length) console.warn(`[${SCRIPT}] ${unreadable.length} file(s) could not be read`, unreadable);
 
   // Persist only when something changed (new, modified, or deleted files)
-  const changed = stale.length > 0 || Object.keys(cache).length !== Object.keys(nextCache).length;
-  if (changed) {
-    // Not fatal: the stats are still correct, the next run is just slower.
-    try { await app.vault.adapter.write(CACHE_PATH, JSON.stringify(nextCache)); }
-    catch (err) { console.warn(`[${SCRIPT}] could not save ${CACHE_PATH}`, err); }
-  }
+  if (stale.length > 0 || Object.keys(cache).length !== Object.keys(nextCache).length) dirty = true;
+  cache = nextCache;
 
   // ── totals ───────────────────────────────────────────────────────────────
 
@@ -142,7 +148,7 @@
       <div style="font-size:22px;font-weight:600;color:var(--text-normal);font-variant-numeric:tabular-nums;">${value}</div>
     </div>`;
 
-  dv.container.innerHTML = `
+  container.innerHTML = `
     <div style="font-family:var(--font-interface);">
       <div style="display:flex;flex-wrap:wrap;gap:8px;">
         ${stat("Pages", fmt(pages))}
@@ -162,4 +168,9 @@
   } catch (err) {
     showError(err);
   }
-})().catch(err => console.error("[vaultStats] unexpected failure", err));
+}
+
+await draw();
+await saveCache();
+component.register(() => { saveCache(); });
+refreshOnChange(draw, (path) => path.endsWith(".md"));

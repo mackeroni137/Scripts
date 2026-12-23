@@ -2,5 +2,8 @@
   "maxDots": 8,
   "maxWords": 1000,
   "colorGradient": "green",
-  "view": "month"
+  "view": "year",
+  "excludeTags": [
+    "log"
+  ]
 }

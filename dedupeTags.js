@@ -32,30 +32,10 @@
 
 "use strict";
 const fs = require("fs");
-const path = require("path");
-const { checkYaml, splitMapping, splitFlowItems, findQuoteEnd, unquote, findVaultRoot, walk } = require("./validateFrontmatter.js");
+const { splitMapping, splitFlowItems, findQuoteEnd, unquote } = require("./validateFrontmatter.js");
+const { parseArgs, collectFiles, col, splitFrontmatter, joinFrontmatter, yamlErrors } = require("./cliCommon.js");
 
 const TAG_KEY = /^tags?$/i;
-
-function parseArgs(argv) {
-  const opts = { paths: [], ignore: [], write: false, quiet: false };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--write") opts.write = true;
-    else if (a === "--quiet" || a === "-q") opts.quiet = true;
-    else if (a === "--ignore") opts.ignore.push(argv[++i]);
-    else if (a === "--help" || a === "-h") { printHelp(); process.exit(0); }
-    else if (a.startsWith("-")) { console.error(`Unknown option: ${a}`); process.exit(2); }
-    else opts.paths.push(a);
-  }
-  if (opts.ignore.includes(undefined)) { console.error("--ignore needs a value"); process.exit(2); }
-  return opts;
-}
-
-function printHelp() {
-  const src = fs.readFileSync(__filename, "utf8").split("\n");
-  console.log(src.slice(1, src.findIndex((l) => l.startsWith('"use strict"')) - 1).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"));
-}
 
 class Skip extends Error {}
 
@@ -139,16 +119,22 @@ function findTagProperties(body) {
 
 const formatTag = (t) => (/^[\p{L}\p{N}\p{M}_\-/.]+$/u.test(t) && !/^-(\s|$)/.test(t) ? t : JSON.stringify(t));
 
+// Throws Skip unless `newBody` adds no YAML errors to `body` (ignoring errors that
+// `expected(msg)` says the rewrite is meant to fix) and has exactly one tag
+// property that reads back as exactly `tags`.
+function verifyTagRewrite(body, newBody, tags, expected = () => false) {
+  const before = yamlErrors(body).errors.filter((m) => !expected(m));
+  const after = yamlErrors(newBody);
+  if (after.errors.length > before.length) throw new Skip(`rewrite would introduce a YAML error (${after.errors[after.errors.length - 1]})`);
+  const tagProps = after.props.filter((p) => TAG_KEY.test(p.key));
+  const got = tagProps[0]?.items?.map((it) => it.value) ?? [];
+  if (tagProps.length !== 1 || JSON.stringify(got) !== JSON.stringify(tags)) throw new Skip("rewritten tags didn't read back correctly");
+}
+
 function dedupeFile(file) {
-  let text = fs.readFileSync(file, "utf8");
-  const bom = text.startsWith("﻿") ? "﻿" : "";
-  if (bom) text = text.slice(1);
-  const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  const lines = text.split(/\r?\n/);
-  if (lines[0].trimEnd() !== "---") return null;
-  const close = lines.findIndex((l, i) => i > 0 && l.trimEnd() === "---");
-  if (close < 0) return null;
-  const body = lines.slice(1, close);
+  const fm = splitFrontmatter(fs.readFileSync(file, "utf8"));
+  if (!fm) return null;
+  const { body } = fm;
 
   const props = findTagProperties(body);
   if (props.length === 0) return null;
@@ -173,44 +159,19 @@ function dedupeFile(file) {
     if (!drop.has(i)) newBody.push(l);
   });
 
-  // Verify: no new YAML errors, and exactly one tags property holding exactly these tags.
-  const errors = (b) => { const e = []; const p = checkYaml(b, 2, (ln, lvl, msg) => lvl === "error" && e.push(msg)); return { e, p }; };
-  const before = errors(body).e.filter((m) => !/^duplicate property 'tags?'/i.test(m));
-  const after = errors(newBody);
-  if (after.e.length > before.length) throw new Skip(`rewrite would introduce a YAML error (${after.e[after.e.length - 1]})`);
-  const tagProps = after.p.filter((p) => TAG_KEY.test(p.key));
-  const got = tagProps[0]?.items?.map((it) => it.value) ?? [];
-  if (tagProps.length !== 1 || JSON.stringify(got) !== JSON.stringify(tags)) throw new Skip("rewritten tags didn't read back correctly");
+  verifyTagRewrite(body, newBody, tags, (m) => /^duplicate property 'tags?'/i.test(m));
 
-  const newText = bom + [...lines.slice(0, 1), ...newBody, ...lines.slice(close)].join(eol);
+  const newText = joinFrontmatter(fm, newBody);
   return { props, tags, removed, recovered: props.some((p) => p.recovered), newText };
 }
 
 function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  const targets = opts.paths.length ? opts.paths : [path.join(__dirname, "..")];
-
-  let vault = null;
-  const files = [];
-  for (const t of targets) {
-    if (!fs.existsSync(t)) { console.error(`Not found: ${t}`); process.exit(2); }
-    const dir = fs.statSync(t).isDirectory() ? t : path.dirname(t);
-    vault ??= findVaultRoot(dir, ".obsidian") ?? path.resolve(dir);
-    if (fs.statSync(t).isDirectory()) walk(t, files);
-    else files.push(t);
-  }
-  const rel = (f) => path.relative(vault, path.resolve(f)).split(path.sep).join("/");
-  const ignored = (r) => opts.ignore.some((p) => r === p.replace(/\/+$/, "") || r.startsWith(p.replace(/\/+$/, "") + "/"));
-
-  const tty = process.stdout.isTTY;
-  const col = (code, s) => (tty ? `\x1b[${code}m${s}\x1b[0m` : s);
+  const opts = parseArgs(process.argv.slice(2), __filename);
+  const { files } = collectFiles(opts);
   const changed = [], skipped = [];
-  let checked = 0;
+  const checked = files.length;
 
-  for (const f of [...new Set(files.map((f) => path.resolve(f)))].sort()) {
-    const r = rel(f);
-    if (ignored(r)) continue;
-    checked++;
+  for (const { file: f, rel: r } of files) {
     let res;
     try { res = dedupeFile(f); } catch (e) {
       if (!(e instanceof Skip)) throw e;
@@ -245,4 +206,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { dedupeFile };
+module.exports = { dedupeFile, findTagProperties, formatTag, verifyTagRewrite, Skip };

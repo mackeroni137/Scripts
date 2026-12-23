@@ -1,47 +1,56 @@
 // exerciseChart.js
 // Line chart of training volume (sets × reps × weight) for the current note's
 // `exercise`, over the last 360 days. Requires the Obsidian Charts plugin.
+// Updates itself when notes change.
+//
+// Usage (in a js-engine block):
+//   const script = "Scripts/exerciseChart.js";
+//   const ctx = await engine.internal.getContextForMarkdownCallingJSFile(context.file?.path ?? "", script);
+//   return (await engine.internal.executeFile(script, { component, container, context: ctx })).result;
 
-(async () => {
+const { moment } = obsidian;
+const SCRIPT = "exerciseChart";
 
-  const SCRIPT = "exerciseChart";
+const kit = await engine.importJs("Scripts/lib/blockKit.js");
+const { showCallout, showError, refreshOnChange } = kit.block({ name: SCRIPT, container, component });
+const { frontmatter, prop, inFolder, wikiLink } = kit;
 
-  // ── error reporting ──────────────────────────────────────────────────────
+// The vault path a "[[wiki link]]" points to, resolved from `fromPath` the way
+// Obsidian resolves links; null if the value isn't a link or the target is missing.
+function linkTarget(value, fromPath) {
+  const link = wikiLink(value);
+  return link ? app.metadataCache.getFirstLinkpathDest(link, fromPath)?.path ?? null : null;
+}
 
-  function showCallout(type, title, message) {
-    const box = dv.container.createDiv({ cls: "callout", attr: { "data-callout": type } });
-    box.createDiv({ cls: "callout-title" })
-      .createDiv({ cls: "callout-title-inner", text: `${SCRIPT}: ${title}` });
-    box.createDiv({ cls: "callout-content" }).createEl("p", { text: message });
-  }
+// ── chart ────────────────────────────────────────────────────────────────
 
-  function showError(err, context = "something went wrong") {
-    console.error(`[${SCRIPT}] ${context}`, err);
-    showCallout("error", context, `${err?.message ?? err} (details in the developer console)`);
-  }
+// An ISO date or date-time (or a JS Date); returns a valid moment or null.
+function toMoment(val) {
+  if (val == null) return null;
+  const m = val instanceof Date ? moment(val) : moment(String(val).trim(), moment.ISO_8601, true);
+  return m.isValid() ? m : null;
+}
 
-  // Accepts a Luxon DateTime, a JS Date or an ISO string; returns a valid DateTime or null.
-  function toDateTime(val) {
-    if (val == null) return null;
-    let dt = null;
-    if (DateTime.isDateTime(val)) dt = val;
-    else if (val instanceof Date) dt = DateTime.fromJSDate(val);
-    else dt = DateTime.fromISO(String(val).trim());
-    return dt?.isValid ? dt : null;
-  }
+const hasTag = (tags, tag) =>
+  Array.isArray(tags) ? tags.includes(tag) : typeof tags === "string" && tags.includes(tag);
 
-  const hasTag = (tags, tag) =>
-    Array.isArray(tags) ? tags.includes(tag) : typeof tags === "string" && tags.includes(tag);
+// Workouts live in the default new-note folder; fall back to the whole vault if unset.
+const folder = (app.vault.getConfig?.("newFileFolderPath") ?? app.vault.config?.newFileFolderPath ?? "")
+  .replace(/^\/+|\/+$/g, "");
 
+let chart = null;
+
+async function draw() {
+  chart?.destroy?.();
+  chart = null;
+  container.empty();
   try {
-
-    const current = dv.current();
-    if (!current) {
+    if (!context.file) {
       showCallout("warning", "no current note", "This script has to run inside a note.");
       return;
     }
 
-    const exercise = current.exercise;
+    const exercise = prop(frontmatter(context.file), "exercise");
     if (exercise == null || String(exercise).trim() === "") {
       showCallout("warning", "no exercise set",
         "Add an `exercise` property to this note to chart its volume.");
@@ -54,40 +63,41 @@
       return;
     }
 
-    let path = current.file.path.split("/");
-    path.pop()
-    let dir = path.join("/");
+    // A workout matches when its `exercise` is this exercise's name, or a link to
+    // the note named after it in this note's folder.
+    const dir = context.file.parent?.path ?? "";
+    const exerciseNotePath = (dir && dir !== "/" ? `${dir}/` : "") + `${exercise}.md`;
+    const isThisExercise = (value, fromPath) =>
+      [].concat(value).some(v => String(v) === String(exercise) || linkTarget(v, fromPath) === exerciseNotePath);
 
-    const cutoff = DateTime.now().minus({ days: 360 });
-
-    // Workouts live in the default new-note folder; fall back to the whole vault if unset.
-    const folder = app.vault.getConfig?.("newFileFolderPath") ?? app.vault.config?.newFileFolderPath ?? "";
-    const source = folder ? dv.pages(`"${folder}"`) : dv.pages();
+    const cutoff = moment().subtract(360, "days");
 
     let skipped = 0;
     const rows = [];
-    for (const p of source) {
-      if (!hasTag(p.tags, "workout")) continue;
-      const ex = String(p.exercise);
-      if (!(ex === String(exercise) || ex.includes(`[[${dir}/${exercise}.md`))) continue;
-      if (p.sets == null || p.reps == null) continue;
+    for (const file of app.vault.getMarkdownFiles()) {
+      if (!inFolder(file.path, folder)) continue;
+      const fm = frontmatter(file);
+      if (!hasTag(prop(fm, "tags"), "workout")) continue;
+      if (!isThisExercise(prop(fm, "exercise"), file.path)) continue;
+      const sets = prop(fm, "sets"), reps = prop(fm, "reps"), weight = prop(fm, "weight");
+      if (sets == null || reps == null) continue;
 
-      const date = toDateTime(p.date);
-      const vol = Number(p.sets) * Number(p.reps) * Number(p.weight ?? 1);
+      const date = toMoment(prop(fm, "date"));
+      const vol = Number(sets) * Number(reps) * Number(weight ?? 1);
       if (!date || !Number.isFinite(vol)) {
         skipped++;
-        console.warn(`[${SCRIPT}] skipping ${p.file.path}: bad date or non-numeric sets/reps/weight`,
-          { date: p.date, sets: p.sets, reps: p.reps, weight: p.weight });
+        console.warn(`[${SCRIPT}] skipping ${file.path}: bad date or non-numeric sets/reps/weight`,
+          { date: prop(fm, "date"), sets, reps, weight });
         continue;
       }
-      if (date <= cutoff) continue;
+      if (date.isSameOrBefore(cutoff)) continue;
       rows.push({ date, vol });
     }
-    rows.sort((a, b) => a.date.toMillis() - b.date.toMillis());
+    rows.sort((a, b) => a.date.valueOf() - b.date.valueOf());
 
     const volumeByDate = new Map();
     for (const { date, vol } of rows) {
-      const day = date.toISODate();
+      const day = date.format("YYYY-MM-DD");
       volumeByDate.set(day, (volumeByDate.get(day) ?? 0) + vol);
     }
 
@@ -99,7 +109,7 @@
       const labels = [...volumeByDate.keys()];
       const data = [...volumeByDate.values()];
 
-      window.renderChart({
+      chart = window.renderChart({
         type: "line",
         data: {
           labels,
@@ -127,7 +137,7 @@
             }
           }
         }
-      }, dv.container);
+      }, container);
     }
 
     if (skipped > 0)
@@ -137,5 +147,8 @@
   } catch (err) {
     showError(err);
   }
+}
 
-})().catch(err => console.error("[exerciseChart] unexpected failure", err));
+await draw();
+component.register(() => chart?.destroy?.());
+refreshOnChange(draw, (path) => path.endsWith(".md") && inFolder(path, folder) || path === context.file?.path);

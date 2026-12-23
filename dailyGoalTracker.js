@@ -1,28 +1,64 @@
 // dailyGoalTracker.js
 // Heatmap calendars of routine-task completion across the daily journal notes.
 // Requires the Heatmap Calendar plugin (renderHeatmapCalendar).
+// Updates itself when journal notes change.
+//
+// Usage (in a js-engine block):
+//   const script = "Scripts/dailyGoalTracker.js";
+//   const ctx = await engine.internal.getContextForMarkdownCallingJSFile(context.file?.path ?? "", script);
+//   return (await engine.internal.executeFile(script, { component, container, context: ctx })).result;
 
-(async () => {
+const SCRIPT = "dailyGoalTracker";
+const filepath = "Areas/Journal"
 
-  const SCRIPT = "dailyGoalTracker";
+const kit = await engine.importJs("Scripts/lib/blockKit.js");
+const { showCallout, showError, refreshOnChange } = kit.block({ name: SCRIPT, container, component });
+const { inFolder } = kit;
 
-  // ── error reporting ──────────────────────────────────────────────────────
+// ── tasks ────────────────────────────────────────────────────────────────
 
-  function showCallout(type, title, message) {
-    const box = dv.container.createDiv({ cls: "callout", attr: { "data-callout": type } });
-    box.createDiv({ cls: "callout-title" })
-      .createDiv({ cls: "callout-title-inner", text: `${SCRIPT}: ${title}` });
-    box.createDiv({ cls: "callout-content" }).createEl("p", { text: message });
-  }
+// Every task in a note, from Obsidian's index of the note:
+// { text, checked, heading } where heading is the nearest heading above the task.
+// A task counts as checked when anything other than a space is between its brackets.
+// Cached per file while its mtime/size are unchanged, so a redraw only re-reads
+// the notes that changed.
+const taskCache = new Map();   // path → { mtime, size, tasks }
 
-  function showError(err, context = "something went wrong") {
-    console.error(`[${SCRIPT}] ${context}`, err);
-    showCallout("error", context, `${err?.message ?? err} (details in the developer console)`);
-  }
+async function tasksOf(file) {
+  const { mtime, size } = file.stat;
+  const hit = taskCache.get(file.path);
+  if (hit && hit.mtime === mtime && hit.size === size) return hit.tasks;
+  const tasks = await readTasks(file);
+  taskCache.set(file.path, { mtime, size, tasks });
+  return tasks;
+}
 
+async function readTasks(file) {
+  const cache = app.metadataCache.getFileCache(file);
+  const items = (cache?.listItems ?? []).filter(i => i.task !== undefined);
+  if (!items.length) return [];
+  const lines = (await app.vault.cachedRead(file)).split(/\r?\n/);
+  const headings = cache.headings ?? [];
+  return items.map(item => {
+    const line = item.position.start.line;
+    let heading;
+    for (const h of headings) {
+      if (h.position.start.line < line) heading = h.heading;
+      else break;
+    }
+    return {
+      // "- [x] Read 10 pages" → "Read 10 pages" (also inside callouts and numbered lists)
+      text: (lines[line] ?? "").replace(/^[\s>]*(?:[-*+]|\d+[.)])\s+\[.\]\s?/, "").trim(),
+      checked: item.task !== " " && item.task !== "",
+      heading,
+    };
+  });
+}
+
+async function draw() {
+  container.empty();
   try {
 
-    const filepath = "Areas/Journal"
     const colorResolution = 255
 
     if (typeof renderHeatmapCalendar !== "function") {
@@ -33,7 +69,7 @@
 
     // valid task headings check
     const HEADINGS = ["Learning", "Morning afternoon routine", "Evening routine"];
-    const checkHeading = (t) => HEADINGS.includes(t.section?.subpath);
+    const checkHeading = (t) => HEADINGS.includes(t.heading);
 
     // creates a 2*n array of tasks and strips any link brackets
     const intensityPair = (t) => [String(t.text ?? "").replace(/[\[\]]/g, ""), t.checked ? 1 : 0];
@@ -41,8 +77,10 @@
     // daily notes are named YYYY-MM-DD; anything else can't be placed on the heatmap
     const isDateName = (name) => /^\d{4}-\d{2}-\d{2}$/.test(name);
 
-    const journalPages = dv.pages(`"${filepath}"`).sort(p => p.file.name, "asc");
-    const dailyPages = journalPages.where(p => isDateName(p.file.name));
+    const journalPages = app.vault.getMarkdownFiles()
+      .filter(f => inFolder(f.path, filepath))
+      .sort((a, b) => a.basename < b.basename ? -1 : a.basename > b.basename ? 1 : 0);
+    const dailyPages = journalPages.filter(f => isDateName(f.basename));
     const ignored = journalPages.length - dailyPages.length;
     if (ignored > 0)
       console.warn(`[${SCRIPT}] ignoring ${ignored} note(s) in ${filepath} not named YYYY-MM-DD`);
@@ -56,13 +94,20 @@
     // store all relavent calendars
     let dataCalendars = {}
 
+    // Read all daily notes' tasks up front, in parallel batches.
+    const results = [];
+    for (let i = 0; i < dailyPages.length; i += 64)
+      results.push(...await Promise.allSettled(dailyPages.slice(i, i + 64).map(tasksOf)));
+
     // look for the most recent daily note
-    const latest = dailyPages.last();
-    const currentDailyTasks = latest.file.tasks.where(checkHeading).map(intensityPair);
+    const latest = dailyPages[dailyPages.length - 1];
+    const latestResult = results[results.length - 1];
+    if (latestResult.status === "rejected") throw latestResult.reason;
+    const currentDailyTasks = latestResult.value.filter(checkHeading).map(intensityPair);
 
     if (currentDailyTasks.length === 0) {
       showCallout("warning", "no routine tasks in the latest daily note",
-        `${latest.file.name} has no tasks under ${HEADINGS.map(h => `"${h}"`).join(", ")}, ` +
+        `${latest.basename} has no tasks under ${HEADINGS.map(h => `"${h}"`).join(", ")}, ` +
         "so there is nothing to track.");
       return;
     }
@@ -82,7 +127,7 @@
         defaultEntryIntensity: 0,   // (optional) defaults to 4
         intensityScaleStart: 0,    // (optional) defaults to lowest value passed to entries.intensity
         intensityScaleEnd: colorResolution,     // (optional) defaults to highest value passed to entries.intensity
-        entries: [],                // (required) populated in the DataviewJS loop below
+        entries: [],                // (required) populated in the loop below
       }
     }
 
@@ -97,10 +142,12 @@
     const failedPages = [];
 
     // populate all calendars with data from journal
-    for (let page of dailyPages) {
+    for (const [i, page] of dailyPages.entries()) {
       try {
         // get all tasks from the file
-        let tasks = page.file.tasks.where(checkHeading).map(intensityPair);
+        const result = results[i];
+        if (result.status === "rejected") throw result.reason;
+        let tasks = result.value.filter(checkHeading).map(intensityPair);
 
         // merge tasks to add number of completions
         let mergedTasks = {};
@@ -124,20 +171,20 @@
           // add data point
           if (intensity > 0 && dataCalendars.hasOwnProperty(name)) {
             dataCalendars[name].entries.push({
-              date: page.file.name, // Format YYYY-MM-DD
+              date: page.basename, // Format YYYY-MM-DD
               intensity: intensity,
             });
           }
 
-          if (dataPoints.hasOwnProperty(page.file.name)) {
-            dataPoints[page.file.name] += task[1][0];
+          if (dataPoints.hasOwnProperty(page.basename)) {
+            dataPoints[page.basename] += task[1][0];
           } else {
-            dataPoints[page.file.name] = task[1][0];
+            dataPoints[page.basename] = task[1][0];
           }
         }
       } catch (err) {
-        failedPages.push(page.file.name);
-        console.error(`[${SCRIPT}] could not process ${page.file.path}`, err);
+        failedPages.push(page.basename);
+        console.error(`[${SCRIPT}] could not process ${page.path}`, err);
       }
     }
 
@@ -153,9 +200,9 @@
 
     // Render one calendar; a failure in one doesn't stop the others.
     const renderCalendar = (title, calendar) => {
-      dv.el("h2", title);
+      container.createEl("h2", { text: title });
       try {
-        renderHeatmapCalendar(dv.container, calendar);
+        renderHeatmapCalendar(container, calendar);
       } catch (err) {
         showError(err, `rendering "${title}" failed`);
       }
@@ -173,10 +220,12 @@
       showCallout("warning", `${failedPages.length} daily note(s) skipped`,
         `${failedPages.join(", ")} could not be processed (details in the developer console).`);
 
-    dv.el("p", currentDailyTasks.length)
+    container.createEl("p", { text: String(currentDailyTasks.length) });
 
   } catch (err) {
     showError(err);
   }
+}
 
-})().catch(err => console.error("[dailyGoalTracker] unexpected failure", err));
+await draw();
+refreshOnChange(draw, (path) => path.endsWith(".md") && inFolder(path, filepath));

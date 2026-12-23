@@ -1,36 +1,50 @@
 // exerciseTable.js
 // Table of workouts in Areas/Workouts, newest first. If the current note has an
-// `exercise` property, only that exercise is shown.
+// `exercise` property, only that exercise is shown. Updates itself when notes change.
+//
+// Usage (in a js-engine block):
+//   const script = "Scripts/exerciseTable.js";
+//   const ctx = await engine.internal.getContextForMarkdownCallingJSFile(context.file?.path ?? "", script);
+//   return (await engine.internal.executeFile(script, { component, container, context: ctx })).result;
 
-(async () => {
+const { MarkdownRenderer, moment } = obsidian;
+const SCRIPT = "exerciseTable";
+const FOLDER = "Areas/Workouts";
 
-  const SCRIPT = "exerciseTable";
+const kit = await engine.importJs("Scripts/lib/blockKit.js");
+const { showCallout, showError, refreshOnChange } = kit.block({ name: SCRIPT, container, component });
+const { frontmatter, prop, inFolder } = kit;
 
-  // ── error reporting ──────────────────────────────────────────────────────
+// ── table ────────────────────────────────────────────────────────────────
 
-  function showCallout(type, title, message) {
-    const box = dv.container.createDiv({ cls: "callout", attr: { "data-callout": type } });
-    box.createDiv({ cls: "callout-title" })
-      .createDiv({ cls: "callout-title-inner", text: `${SCRIPT}: ${title}` });
-    box.createDiv({ cls: "callout-content" }).createEl("p", { text: message });
-  }
+const hasTag = (tags, tag) =>
+  Array.isArray(tags) ? tags.includes(tag) : typeof tags === "string" && tags.includes(tag);
 
-  function showError(err, context = "something went wrong") {
-    console.error(`[${SCRIPT}] ${context}`, err);
-    showCallout("error", context, `${err?.message ?? err} (details in the developer console)`);
-  }
+// Dates are shown the way Dataview shows them ("December 01, 2026").
+function formatValue(v) {
+  if (v == null || v === "") return "-";
+  if (Array.isArray(v)) return v.map(formatValue).join(", ");
+  const s = String(v).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return moment(s, "YYYY-MM-DD").format("MMMM DD, YYYY");
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) return moment(s, moment.ISO_8601).format("h:mm A - MMMM DD, YYYY");
+  return s;
+}
+const cell = (v) => formatValue(v).replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 
-  const hasTag = (tags, tag) =>
-    Array.isArray(tags) ? tags.includes(tag) : typeof tags === "string" && tags.includes(tag);
-
+async function draw() {
+  container.empty();
   try {
+    const currentExercise = context.file ? prop(frontmatter(context.file), "exercise") : undefined;
 
-    const FOLDER = "Areas/Workouts";
-    const currentExercise = dv.current()?.exercise;
-    const pages = dv.pages(`"${FOLDER}"`)
-      .where(p => hasTag(p.tags, "workout"))
-      .where(p => !currentExercise || p.exercise === currentExercise)
-      .sort(p => p.date, "desc");
+    const pages = app.vault.getMarkdownFiles()
+      .filter(f => inFolder(f.path, FOLDER))
+      .map(f => frontmatter(f))
+      .filter(fm => hasTag(prop(fm, "tags"), "workout"))
+      .filter(fm => !currentExercise || prop(fm, "exercise") === currentExercise);
+
+    // Newest first; notes without a date go last.
+    const dateKey = (fm) => String(prop(fm, "date") ?? "");
+    pages.sort((a, b) => dateKey(b).localeCompare(dateKey(a)));
 
     if (pages.length === 0) {
       showCallout("info", "no workouts found",
@@ -40,20 +54,27 @@
       return;
     }
 
-    dv.table(
-      ["Date", "Exercise", "Sets", "Reps", "Weight", "Time"],
-      pages.map(p => [
-        p.date,
-        p.exercise,
-        p.sets,
-        p.reps,
-        p.weight ?? "-",
-        p.time ?? "-",
-      ])
-    );
+    const headers = ["Date", "Exercise", "Sets", "Reps", "Weight", "Time"];
+    const rows = pages.map(fm => [
+      prop(fm, "date"),
+      prop(fm, "exercise"),
+      prop(fm, "sets"),
+      prop(fm, "reps"),
+      prop(fm, "weight"),
+      prop(fm, "time"),
+    ]);
+    const md = [
+      `| ${headers.join(" | ")} |`,
+      `| ${headers.map(() => "---").join(" | ")} |`,
+      ...rows.map(r => `| ${r.map(cell).join(" | ")} |`),
+    ].join("\n");
+
+    await MarkdownRenderer.render(app, md, container.createDiv(), context.file?.path ?? "", component);
 
   } catch (err) {
     showError(err);
   }
+}
 
-})().catch(err => console.error("[exerciseTable] unexpected failure", err));
+await draw();
+refreshOnChange(draw, (path) => inFolder(path, FOLDER) || path === context.file?.path);

@@ -1,46 +1,40 @@
 // todoCount.js
 // Writes the current note's task counts to its `Checked` / `Unchecked` properties
-// (removes them when the note has no tasks).
+// (removes them when the note has no tasks). Updates them again whenever the
+// note changes, for as long as the note is open.
+//
+// Usage (in a js-engine block):
+//   const script = "Scripts/todoCount.js";
+//   const ctx = await engine.internal.getContextForMarkdownCallingJSFile(context.file?.path ?? "", script);
+//   return (await engine.internal.executeFile(script, { component, container, context: ctx })).result;
 
-(async () => {
+const SCRIPT = "todoCount";
 
-  const SCRIPT = "todoCount";
+const kit = await engine.importJs("Scripts/lib/blockKit.js");
+const { showCallout, showError, refreshOnChange } = kit.block({ name: SCRIPT, container, component });
 
-  // ── error reporting ──────────────────────────────────────────────────────
+// ── counting ─────────────────────────────────────────────────────────────
 
-  function showCallout(type, title, message) {
-    const box = dv.container.createDiv({ cls: "callout", attr: { "data-callout": type } });
-    box.createDiv({ cls: "callout-title" })
-      .createDiv({ cls: "callout-title-inner", text: `${SCRIPT}: ${title}` });
-    box.createDiv({ cls: "callout-content" }).createEl("p", { text: message });
-  }
+// Task counts from Obsidian's index of the note. A task counts as checked when
+// anything other than a space is between its brackets ([x], [-], [/] …).
+function getTodoCount(file) {
+  const tasks = (app.metadataCache.getFileCache(file)?.listItems ?? []).filter(i => i.task !== undefined);
+  const checked = tasks.filter(t => t.task !== " " && t.task !== "").length;
+  return { unchecked: tasks.length - checked, checked, total: tasks.length };
+}
 
-  function showError(err, context = "something went wrong") {
-    console.error(`[${SCRIPT}] ${context}`, err);
-    showCallout("error", context, `${err?.message ?? err} (details in the developer console)`);
-  }
-
-  // Returns todo counts for a single page
-  function getTodoCount(page) {
-    const tasks = page.file.tasks ?? [];
-    const unchecked = tasks.filter(t => !t.checked).length;
-    const checked = tasks.filter(t => t.checked).length;
-    return { unchecked, checked, total: unchecked + checked };
-  }
-
+async function update() {
+  container.empty();
   try {
-
-    const current = dv.current();
-    if (!current) {
+    const file = context.file;
+    if (!file) {
       showCallout("warning", "no current note", "This script has to run inside a note.");
       return;
     }
 
-    const count = getTodoCount(current);
-    const file = app.vault.getAbstractFileByPath(current.file.path);
-    if (!file) throw new Error(`"${current.file.path}" was not found in the vault`);
+    const count = getTodoCount(file);
 
-    // Skip the write when nothing changed: every write re-renders this block.
+    // Skip the write when nothing changed: every write is itself a change to the note.
     const fm = app.metadataCache.getFileCache(file)?.frontmatter ?? {};
     const upToDate = count.total === 0
       ? !("Checked" in fm) && !("Unchecked" in fm)
@@ -65,5 +59,7 @@
   } catch (err) {
     showError(err);
   }
+}
 
-})().catch(err => console.error("[todoCount] unexpected failure", err));
+await update();
+if (context.file) refreshOnChange(update, (path) => path === context.file.path);
